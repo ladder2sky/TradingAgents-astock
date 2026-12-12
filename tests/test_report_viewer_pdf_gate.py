@@ -99,6 +99,7 @@ def _load_report_viewer(monkeypatch, fake_st: _FakeStreamlit):
     langchain_stub = types.ModuleType("langchain_core")
     langchain_stub.messages = messages_stub
     pdf_export_stub = types.ModuleType("web.pdf_export")
+    pdf_export_stub.generate_html = lambda *args, **kwargs: "<html>stub</html>"
     pdf_export_stub.generate_markdown = lambda *args, **kwargs: "markdown"
     pdf_export_stub.generate_pdf = lambda *args, **kwargs: b"%PDF-stub"
     missing_data_stub = types.ModuleType("tradingagents.dataflows.missing_data")

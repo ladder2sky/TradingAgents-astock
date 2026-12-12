@@ -11,20 +11,20 @@ from tradingagents.graph.trading_graph import TradingAgentsGraph
 load_dotenv()
 
 # ── MiniMax 示例（推荐）─────────────────────────────
-config = {
-    "llm_provider": "minimax",
-    "deep_think_llm": "MiniMax-M2.7",
-    "quick_think_llm": "MiniMax-M2.7-highspeed",
-    "output_language": "Chinese",
-}
-
-# ── DeepSeek 示例 ───────────────────────────────────
 # config = {
-#     "llm_provider": "deepseek",
-#     "deep_think_llm": "deepseek-chat",
-#     "quick_think_llm": "deepseek-chat",
+#     "llm_provider": "minimax",
+#     "deep_think_llm": "MiniMax-M2.7",
+#     "quick_think_llm": "MiniMax-M2.7-highspeed",
 #     "output_language": "Chinese",
 # }
+
+# ── DeepSeek 示例 ───────────────────────────────────
+config = {
+    "llm_provider": "deepseek",
+    "deep_think_llm": "deepseek-chat",
+    "quick_think_llm": "deepseek-chat",
+    "output_language": "Chinese",
+}
 
 if __name__ == "__main__":
     ta = TradingAgentsGraph(debug=True, config=config)

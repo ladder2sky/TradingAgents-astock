@@ -37,9 +37,9 @@ class TestParseRating:
     def test_rendered_pm_markdown_shape(self):
         # The exact shape produced by render_pm_decision must always parse.
         text = (
-            "**Rating**: Buy\n\n"
-            "**Executive Summary**: Enter at $189-192, 6% portfolio cap.\n\n"
-            "**Investment Thesis**: AI capex cycle intact; institutional flows constructive."
+            "**评级**: Buy\n\n"
+            "**执行摘要**: Enter at $189-192, 6% portfolio cap.\n\n"
+            "**投资逻辑**: AI capex cycle intact; institutional flows constructive."
         )
         assert parse_rating(text) == "Buy"
 
@@ -151,7 +151,7 @@ class TestParseRatingChinese:
 class TestSignalProcessor:
     def test_returns_rating_from_pm_markdown(self):
         sp = SignalProcessor()
-        md = "**Rating**: Overweight\n\n**Executive Summary**: Build gradually."
+        md = "**评级**: Overweight\n\n**执行摘要**: Build gradually."
         assert sp.process_signal(md) == "Overweight"
 
     def test_makes_no_llm_calls(self):

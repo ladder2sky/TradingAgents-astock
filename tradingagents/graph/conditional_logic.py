@@ -1,6 +1,7 @@
 # TradingAgents/graph/conditional_logic.py
 
 from tradingagents.agents.utils.agent_states import AgentState
+from tradingagents.agents.utils.context import ROLE_PREFIXES
 
 
 class ConditionalLogic:
@@ -74,7 +75,11 @@ class ConditionalLogic:
             state["investment_debate_state"]["count"] >= 2 * self.max_debate_rounds
         ):  # 3 rounds of back-and-forth between 2 agents
             return "Research Manager"
-        if state["investment_debate_state"]["current_response"].startswith("Bull"):
+        # 辩手把发言拼成「{角色前缀}: 正文」，前缀随 output_language 中文化，
+        # 故按 ROLE_PREFIXES 判定上一位发言者，而非硬编码英文 "Bull"。
+        if state["investment_debate_state"]["current_response"].startswith(
+            ROLE_PREFIXES["bull"]
+        ):
             return "Bear Researcher"
         return "Bull Researcher"
 

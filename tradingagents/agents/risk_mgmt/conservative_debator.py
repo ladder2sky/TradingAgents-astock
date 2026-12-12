@@ -1,6 +1,7 @@
 
 
-from tradingagents.agents.utils.context import compact_history
+from tradingagents.agents.utils.agent_utils import get_language_instruction
+from tradingagents.agents.utils.context import ROLE_PREFIXES, compact_history
 
 
 def create_conservative_debator(llm):
@@ -45,11 +46,11 @@ Hot Money / Capital Flow Report: {hot_money_report}
 Lockup Expiry / Insider Reduction Report: {lockup_report}
 Conversation history: {compact_history(history)} If no responses yet, present your own argument.
 
-Demonstrate why a conservative stance is the safest path, especially given A-share market structure where downside protection mechanisms (stop-loss, same-day exit) are severely limited. Output conversationally without special formatting."""
+Demonstrate why a conservative stance is the safest path, especially given A-share market structure where downside protection mechanisms (stop-loss, same-day exit) are severely limited. Output conversationally without special formatting.""" + get_language_instruction()
 
         response = llm.invoke(prompt)
 
-        argument = f"Conservative Analyst: {response.content}"
+        argument = f"{ROLE_PREFIXES['conservative']}: {response.content}"
 
         new_risk_debate_state = {
             "history": history + "\n" + argument,

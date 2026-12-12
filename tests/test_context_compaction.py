@@ -28,23 +28,23 @@ class TestCompactHistory:
         assert compact_history("   \n  ") == ""
 
     def test_under_max_turns_returns_unchanged(self):
-        history = _make_history("Bull Analyst: 看多论点。", "Bear Analyst: 看空论点。")
+        history = _make_history("多头研究员: 看多论点。", "空头研究员: 看空论点。")
         assert compact_history(history) == history
 
     def test_exact_max_turns_returns_unchanged(self):
         history = _make_history(
-            "Bull Analyst: a。", "Bear Analyst: b。", "Bull Analyst: c。", "Bear Analyst: d。"
+            "多头研究员: a。", "空头研究员: b。", "多头研究员: c。", "空头研究员: d。"
         )
         assert compact_history(history, max_turns=4) == history
 
     def test_over_max_turns_compacts_old_rounds(self):
         history = _make_history(
-            "Bull Analyst: 早期看多论点一。早期看多论点二。",
-            "Bear Analyst: 早期看空论点一。早期看空论点二。",
-            "Bull Analyst: 近期论点A。",
-            "Bear Analyst: 近期论点B。",
-            "Bull Analyst: 近期论点C。",
-            "Bear Analyst: 近期论点D。",
+            "多头研究员: 早期看多论点一。早期看多论点二。",
+            "空头研究员: 早期看空论点一。早期看空论点二。",
+            "多头研究员: 近期论点A。",
+            "空头研究员: 近期论点B。",
+            "多头研究员: 近期论点C。",
+            "空头研究员: 近期论点D。",
         )
         out = compact_history(history, max_turns=4)
 
@@ -62,16 +62,16 @@ class TestCompactHistory:
 @pytest.mark.unit
 class TestHelpers:
     def test_speaker_extraction(self):
-        assert _speaker("Bull Analyst: x") == "Bull Analyst"
-        assert _speaker("Aggressive Analyst: x") == "Aggressive Analyst"
-        assert _speaker("Conservative Analyst: x") == "Conservative Analyst"
-        assert _speaker("Neutral Analyst: x") == "Neutral Analyst"
+        assert _speaker("多头研究员: x") == "多头研究员"
+        assert _speaker("激进风险分析师: x") == "激进风险分析师"
+        assert _speaker("保守风险分析师: x") == "保守风险分析师"
+        assert _speaker("中性风险分析师: x") == "中性风险分析师"
 
     def test_speaker_fallback(self):
-        assert _speaker("没有前缀") == "Analyst"
+        assert _speaker("没有前缀") == "分析师"
 
     def test_first_sentence_truncates_long_text(self):
-        result = _first_sentence("Bull Analyst: " + "x" * 300)
+        result = _first_sentence("多头研究员: " + "x" * 300)
         assert result.endswith("…")
         assert len(result) == _SUMMARY_MAX_CHARS + 1
 
@@ -93,7 +93,7 @@ class TestDebatorDedup:
                 captured["prompt"] = prompt
                 return _FakeResponse("看多论点。")
 
-        bear_arg = "Bear Analyst: 看空论点一。"
+        bear_arg = "空头研究员: 看空论点一。"
         state = {
             "market_report": "m",
             "sentiment_report": "s",
@@ -126,8 +126,8 @@ class TestDebatorDedup:
                 captured["prompt"] = prompt
                 return _FakeResponse("激进论点。")
 
-        cons_arg = "Conservative Analyst: 保守论点。"
-        neu_arg = "Neutral Analyst: 中性论点。"
+        cons_arg = "保守风险分析师: 保守论点。"
+        neu_arg = "中性风险分析师: 中性论点。"
         state = {
             "market_report": "m",
             "sentiment_report": "s",

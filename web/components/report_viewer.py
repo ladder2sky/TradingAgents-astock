@@ -12,7 +12,7 @@ from tradingagents.dataflows.missing_data import (
     get_missing_tasks,
     retry_missing_tasks,
 )
-from web.pdf_export import generate_markdown, generate_pdf
+from web.pdf_export import generate_html, generate_markdown, generate_pdf
 from web.stock_display import normalize_stock_mentions, stock_display_label
 
 
@@ -211,7 +211,7 @@ def render_report(
     requires_reanalysis = bool(final_state.get("missing_data_requires_reanalysis"))
     missing_panel_key = f"missing_panel_{ticker}_{trade_date}"
 
-    col_md, col_pdf, col_missing, col_spacer = st.columns([1, 1, 1, 1])
+    col_md, col_html, col_pdf, col_missing, col_spacer = st.columns([1, 1, 1, 1, 1])
     with col_md:
         md_text = generate_markdown(final_state, ticker, trade_date, signal)
         st.download_button(
@@ -221,6 +221,24 @@ def render_report(
             mime="text/markdown",
             use_container_width=True,
         )
+    with col_html:
+        try:
+            html_text = generate_html(final_state, ticker, trade_date, signal)
+            st.download_button(
+                "🌐 下载 HTML",
+                data=html_text.encode("utf-8"),
+                file_name=f"TradingAgents-Astock_{_safe_filename_label(ticker_label)}_{trade_date}.html",
+                mime="text/html",
+                use_container_width=True,
+                help="推荐：浏览器打开后表格/emoji 渲染完美，可打印另存为 PDF",
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.button(
+                "🌐 HTML 不可用",
+                disabled=True,
+                use_container_width=True,
+                help=f"HTML 生成失败：{exc}",
+            )
     with col_pdf:
         try:
             pdf_bytes = generate_pdf(final_state, ticker, trade_date, signal)

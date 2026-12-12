@@ -46,6 +46,10 @@ dependencies = [
 # 依赖链为 claude-agent-sdk → mcp → httpx2，**不碰 httpx**，故与 mootdx 的
 # httpx<0.26 无冲突（已 uv lock 实测）——与 #87 移除的 [google] 情况不同。
 agentsdk = ["claude-agent-sdk>=0.2.82"]
+# A股专业数据源：Tushare 官方接口（主）+ AKShare 免费兜底。
+# 作为 a_stock.py 内部回退，在 mootdx/东财等直连源失败时接管
+# 财务、股东、资金流、北向、股票列表、新闻等。均不依赖 httpx，与 mootdx 无冲突。
+astock-data = ["tushare>=1.4.0", "akshare>=1.16.0"]
 
 [project.urls]
 Homepage = "https://github.com/simonlin1212/tradingagents-astock"

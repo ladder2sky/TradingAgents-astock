@@ -10,11 +10,22 @@ from __future__ import annotations
 
 import re
 
-# 辩手把每条发言拼成「{角色} Analyst: {正文}」（见 bull/bear 及三个 risk debator 的
-# argument 构造）。按「换行 + 角色前缀」切分出各条发言；正文几乎不会出现这类前缀。
-_ROUND_SPLIT = re.compile(
-    r"\n(?=(?:Bull|Bear|Aggressive|Conservative|Neutral) Analyst:)"
-)
+# 角色前缀：辩手把每条发言拼成「{角色}: {正文}」（见 bull/bear 及三个 risk debator 的
+# argument 构造）。这是报告与辩论历史里**对用户可见**的角色标签，随 output_language
+# 一并中文化；LangGraph 的节点名（setup.py 里的 "Bull Analyst" 等内部键）与之解耦，
+# 保持英文不受影响。
+ROLE_PREFIXES: dict[str, str] = {
+    "bull": "多头研究员",
+    "bear": "空头研究员",
+    "aggressive": "激进风险分析师",
+    "conservative": "保守风险分析师",
+    "neutral": "中性风险分析师",
+}
+
+_ROLE_ALT = "|".join(ROLE_PREFIXES.values())
+
+# 按「换行 + 角色前缀」切分出各条发言；正文几乎不会出现这类前缀。
+_ROUND_SPLIT = re.compile(rf"\n(?=(?:{_ROLE_ALT}):)")
 
 # 早期发言压成一行时，首句截断到该长度，避免摘要本身再膨胀。
 _SUMMARY_MAX_CHARS = 120
@@ -48,12 +59,12 @@ def compact_history(history: str, max_turns: int = 4) -> str:
 
 
 def _speaker(turn: str) -> str:
-    """取一条发言开头的角色名（如 'Bull Analyst'），识别不到回退 'Analyst'。"""
+    """取一条发言开头的角色名（如 '多头研究员'），识别不到回退 '分析师'。"""
     text = turn.strip()
-    for name in ("Bull", "Bear", "Aggressive", "Conservative", "Neutral"):
-        if text.startswith(f"{name} Analyst"):
-            return f"{name} Analyst"
-    return "Analyst"
+    for name in ROLE_PREFIXES.values():
+        if text.startswith(name):
+            return name
+    return "分析师"
 
 
 def _first_sentence(turn: str) -> str:

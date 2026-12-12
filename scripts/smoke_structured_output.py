@@ -152,9 +152,9 @@ def main() -> int:
     #    section headers so downstream consumers (memory log, CLI display,
     #    saved reports) keep working.
     checks = [
-        ("Research Manager", investment_plan, ["**Recommendation**:"]),
-        ("Trader",           trader_plan,     ["**Action**:", "FINAL TRANSACTION PROPOSAL:"]),
-        ("Portfolio Manager", final_decision, ["**Rating**:", "**Executive Summary**:", "**Investment Thesis**:"]),
+        ("Research Manager", investment_plan, ["**推荐评级**:"]),
+        ("Trader",           trader_plan,     ["**操作**:", "最终交易建议:"]),
+        ("Portfolio Manager", final_decision, ["**评级**:", "**执行摘要**:", "**投资逻辑**:"]),
     ]
     print("\n" + "=" * 70 + "\nStructure checks\n" + "=" * 70)
     failures = 0

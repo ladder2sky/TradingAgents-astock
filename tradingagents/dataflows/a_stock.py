@@ -122,7 +122,10 @@ _code_to_name: dict[str, str] | None = None
 
 
 def _build_name_code_map() -> tuple[dict[str, str], dict[str, str]]:
-    """Build name→code and code→name maps via mootdx (both SH & SZ markets)."""
+    """Build name→code and code→name maps.
+
+    优先 Tushare stock_basic（稳定、字段全），其次 AKShare，最后 mootdx（通达信 TCP）。
+    """
     global _name_to_code, _code_to_name
     if _name_to_code is not None:
         return _name_to_code, _code_to_name
@@ -130,25 +133,51 @@ def _build_name_code_map() -> tuple[dict[str, str], dict[str, str]]:
     n2c: dict[str, str] = {}
     c2n: dict[str, str] = {}
 
-    try:
-        for market in (0, 1):  # 0=SZ, 1=SH
-            stocks = _mootdx_call("stocks", market=market)
-            if stocks is None or stocks.empty:
+    def _ingest(df, code_col: str) -> None:
+        for _, row in df.iterrows():
+            code = str(row.get(code_col) or "").strip()
+            name = str(row.get("name") or "").strip()
+            if not _re.match(r"^[036]\d{5}$", code):
                 continue
-            for _, row in stocks.iterrows():
-                code = str(row["code"]).strip()
-                name = str(row["name"]).strip()
-                if not _re.match(r"^[036]\d{5}$", code):
-                    continue
-                clean_name = name.replace(" ", "").replace("　", "")
-                n2c[clean_name] = code
-                c2n[code] = clean_name
+            clean_name = name.replace(" ", "").replace("　", "")
+            n2c[clean_name] = code
+            c2n[code] = clean_name
+
+    # 1) Tushare stock_basic（推荐）→ 2) AKShare 兜底
+    try:
+        from . import tushare_source as _ts
+
+        df = _ts.stock_basic() if _ts.available() else None
+        if df is None or df.empty:
+            df = _ts.ak_stock_code_name()
+        if df is not None and not df.empty:
+            code_col = "symbol" if "symbol" in df.columns else "code"
+            if code_col in df.columns and "name" in df.columns:
+                _ingest(df, code_col)
     except Exception as e:
-        # 网络抖动/通达信不可达时给出明确提示，而非冒泡成风马牛不相及的报错（#46/#66）
-        raise ValueError(
-            "无法通过 mootdx 解析股票名称（通达信服务暂时不可达）：%s。"
-            "请稍后重试，或直接输入 6 位股票代码。" % e
-        ) from e
+        logger.warning("Tushare/AKShare name-code map failed: %s", e)
+
+    # 3) mootdx 回退（仅在前两条路径都无数据时）
+    if not n2c:
+        try:
+            for market in (0, 1):  # 0=SZ, 1=SH
+                stocks = _mootdx_call("stocks", market=market)
+                if stocks is None or stocks.empty:
+                    continue
+                for _, row in stocks.iterrows():
+                    code = str(row["code"]).strip()
+                    name = str(row["name"]).strip()
+                    if not _re.match(r"^[036]\d{5}$", code):
+                        continue
+                    clean_name = name.replace(" ", "").replace("　", "")
+                    n2c[clean_name] = code
+                    c2n[code] = clean_name
+        except Exception as e:
+            # 三条路径都失败时给出明确提示，而非冒泡成风马牛不相及的报错（#46/#66）
+            raise ValueError(
+                "无法解析股票名称（Tushare/AKShare/mootdx 均不可用）：%s。"
+                "请稍后重试，或直接输入 6 位股票代码。" % e
+            ) from e
 
     _name_to_code = n2c
     _code_to_name = c2n
@@ -672,6 +701,34 @@ def _sina_kline_fallback(code: str, start_date: str = None, end_date: str = None
     return df
 
 
+def _tushare_daily_ohlcv(code: str, start_date: str = None, end_date: str = None) -> pd.DataFrame:
+    """Fetch daily OHLCV from Tushare `daily` (historical only).
+
+    Tushare daily 在交易日 17:00 后才更新当天数据，盘中/未更新时当天 K 线需用
+    新浪等实时源补充（由调用方走 _supplement_stale_ohlcv_with_sina）。
+    返回列：Date, Open, High, Low, Close, Volume（Volume 单位：股，与 mootdx 一致）。
+    """
+    from . import tushare_source as _ts
+
+    if not _ts.available():
+        return pd.DataFrame()
+
+    ts_start = start_date.replace("-", "") if start_date else None
+    ts_end = end_date.replace("-", "") if end_date else None
+    df = _ts.daily(code, start_date=ts_start, end_date=ts_end)
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = df.copy()
+    df["Date"] = pd.to_datetime(df["trade_date"], format="%Y%m%d")
+    # Tushare vol 单位为手，×100 转成股，与 mootdx/sina 保持一致
+    df["Volume"] = pd.to_numeric(df["vol"], errors="coerce").fillna(0) * 100
+    df = df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"})
+    df = df[["Date", "Open", "High", "Low", "Close", "Volume"]]
+    df = _normalize_ohlcv_dates(df)
+    return df.sort_values("Date").reset_index(drop=True)
+
+
 def _last_ohlcv_date(df: pd.DataFrame) -> pd.Timestamp | None:
     """Return the latest OHLCV Date in a normalized dataframe."""
     if df is None or df.empty or "Date" not in df.columns:
@@ -768,37 +825,38 @@ def _load_ohlcv_astock(symbol: str, curr_date: str) -> pd.DataFrame:
             cutoff = pd.to_datetime(curr_date)
             return data[data["Date"] <= cutoff]
 
-    # Fetch from mootdx — 800 daily bars (~3 years of trading days)
-    try:
-        df = _mootdx_call("bars", symbol=code, category=4, offset=800)
-
-        if df is None or df.empty:
-            raise ValueError(f"No OHLCV data from mootdx for {code}")
-
-        # mootdx returns index named 'datetime' AND a column named 'datetime'
-        # (plus year/month/day/hour/minute/volume). Drop duplicates before reset.
-        df = df.drop(columns=["datetime", "year", "month", "day", "hour", "minute"], errors="ignore")
-        df = df.reset_index()  # moves index 'datetime' → column 'datetime'
-        rename_map = {
-            "datetime": "Date",
-            "open": "Open",
-            "close": "Close",
-            "high": "High",
-            "low": "Low",
-            "volume": "Volume",
-        }
-        df = df.rename(columns=rename_map)
-        df = df[["Date", "Open", "High", "Low", "Close", "Volume"]]
-        df = _normalize_ohlcv_dates(df)
-    except Exception as e:
-        logger.warning("mootdx OHLCV failed for %s: %s, trying sina HTTP fallback", code, e)
-        # Fallback: Sina direct HTTP API
+    # 历史行情优先 Tushare daily（通达信 TCP 在部分网络被拦）；
+    # 当天数据 Tushare 要等 17:00 后才更新，由 _supplement_stale_ohlcv_with_sina 补。
+    df = _tushare_daily_ohlcv(code)
+    if df is None or df.empty:
+        # 兜底：mootdx TCP（通达信）→ 新浪 HTTP
         try:
-            df = _sina_kline_fallback(code)
-            if df.empty:
-                raise ValueError(f"No OHLCV data from sina for {code}")
-        except Exception:
-            raise ValueError(f"No OHLCV data from mootdx/sina for {code}")
+            df = _mootdx_call("bars", symbol=code, category=4, offset=800)
+
+            if df is None or df.empty:
+                raise ValueError(f"No OHLCV data from mootdx for {code}")
+
+            df = df.drop(columns=["datetime", "year", "month", "day", "hour", "minute"], errors="ignore")
+            df = df.reset_index()
+            rename_map = {
+                "datetime": "Date",
+                "open": "Open",
+                "close": "Close",
+                "high": "High",
+                "low": "Low",
+                "volume": "Volume",
+            }
+            df = df.rename(columns=rename_map)
+            df = df[["Date", "Open", "High", "Low", "Close", "Volume"]]
+            df = _normalize_ohlcv_dates(df)
+        except Exception as e:
+            logger.warning("mootdx OHLCV failed for %s: %s, trying sina HTTP fallback", code, e)
+            try:
+                df = _sina_kline_fallback(code)
+                if df.empty:
+                    raise ValueError(f"No OHLCV data from sina for {code}")
+            except Exception:
+                raise ValueError(f"No OHLCV data from tushare/mootdx/sina for {code}")
 
     df, _ = _supplement_stale_ohlcv_with_sina(code, df, curr_date, start_date=None)
 
@@ -823,46 +881,55 @@ def get_stock_data(
     start_date: Annotated[str, "Start date in yyyy-mm-dd format"],
     end_date: Annotated[str, "End date in yyyy-mm-dd format"],
 ) -> str:
-    """Get OHLCV stock price data via mootdx."""
+    """Get OHLCV stock price data.
+
+    历史行情优先 Tushare daily；当天（Tushare 17:00 后才更新）由新浪 HTTP 补充。
+    通达信 mootdx 仅作 Tushare/新浪均失败时的末位兜底。
+    """
     code = _normalize_ticker(symbol)
 
-    data_source = "mootdx (TCP)"
-    try:
-        df = _mootdx_call("bars", symbol=code, category=4, offset=800)
-
-        if df is None or df.empty:
-            raise ValueError(f"No data from mootdx for {code}")
-
-        # Drop duplicate datetime column + extra columns before reset_index
-        df = df.drop(
-            columns=["datetime", "year", "month", "day", "hour", "minute"],
-            errors="ignore",
-        )
-        df = df.reset_index()  # index 'datetime' → column 'datetime'
-        df = df.rename(
-            columns={
-                "datetime": "Date",
-                "open": "Open",
-                "close": "Close",
-                "high": "High",
-                "low": "Low",
-                "volume": "Volume",
-                "amount": "Amount",
-            }
-        )
-        df = _normalize_ohlcv_dates(df)
-
-    except Exception as e:
-        logger.warning("mootdx K-line failed for %s: %s, trying sina HTTP fallback", code, e)
-        # Fallback: Sina direct HTTP API
+    # 1) Tushare daily（历史）
+    df = _tushare_daily_ohlcv(code, start_date, end_date)
+    if df is not None and not df.empty:
+        data_source = "Tushare daily"
+    else:
+        # 2) mootdx TCP（通达信）→ 3) 新浪 HTTP 兜底
+        data_source = "mootdx (TCP)"
         try:
-            df = _sina_kline_fallback(code, start_date, end_date)
-            if df.empty:
-                return "K线数据获取失败：mootdx和新浪备用源均不可用，请检查网络连接"
-            data_source = "sina HTTP (fallback)"
-        except Exception:
-            return "K线数据获取失败：mootdx和新浪备用源均不可用，请检查网络连接"
+            df = _mootdx_call("bars", symbol=code, category=4, offset=800)
 
+            if df is None or df.empty:
+                raise ValueError(f"No data from mootdx for {code}")
+
+            df = df.drop(
+                columns=["datetime", "year", "month", "day", "hour", "minute"],
+                errors="ignore",
+            )
+            df = df.reset_index()
+            df = df.rename(
+                columns={
+                    "datetime": "Date",
+                    "open": "Open",
+                    "close": "Close",
+                    "high": "High",
+                    "low": "Low",
+                    "volume": "Volume",
+                    "amount": "Amount",
+                }
+            )
+            df = _normalize_ohlcv_dates(df)
+
+        except Exception as e:
+            logger.warning("mootdx K-line failed for %s: %s, trying sina HTTP fallback", code, e)
+            try:
+                df = _sina_kline_fallback(code, start_date, end_date)
+                if df.empty:
+                    return "K线数据获取失败：Tushare/通达信/新浪备用源均不可用，请检查网络连接"
+                data_source = "sina HTTP (fallback)"
+            except Exception:
+                return "K线数据获取失败：Tushare/通达信/新浪备用源均不可用，请检查网络连接"
+
+    # 补充 Tushare 未更新的当天 K 线（盘中或收盘后 17:00 前）
     df, supplemented = _supplement_stale_ohlcv_with_sina(code, df, end_date, start_date)
     if supplemented:
         data_source = f"{data_source} + sina HTTP supplement"
@@ -979,6 +1046,83 @@ def get_indicators(
 # ---- 3. get_fundamentals ----
 
 
+def _tushare_fundamental_lines(code: str, curr_date: str | None) -> list[str]:
+    """Tushare 财务/估值补充（供 get_fundamentals 回退）。
+
+    - daily_basic：时点估值与股本（PE-TTM/PB/总股本/流通股本/总市值/流通市值）。
+      历史分析日取该日的值（避免用今天的快照复盘历史）；实时取最近交易日。
+    - fina_indicator：最新报告期的 ROE/EPS/每股净资产/毛利率/资产负债率/同比。
+    """
+    from . import tushare_source as _ts
+
+    out: list[str] = []
+    d = str(curr_date)[:10].replace("-", "") if curr_date else ""
+    historical = bool(curr_date) and _is_historical(curr_date)
+
+    # --- 时点估值 / 股本（daily_basic）---
+    try:
+        if historical and len(d) == 8:
+            start = (datetime.strptime(d, "%Y%m%d") - timedelta(days=14)).strftime("%Y%m%d")
+            db = _ts.daily_basic(code, start_date=start, end_date=d)
+        else:
+            db = _ts.daily_basic(code)
+        if db is not None and not db.empty:
+            db = db.sort_values("trade_date")
+            if historical and len(d) == 8:
+                db = db[db["trade_date"] <= d]
+            if not db.empty:
+                r = db.iloc[-1]
+                out.append("\n--- Tushare 估值与股本 ---")
+                out.append(f"估值时点: {r.get('trade_date')}")
+                for fld, lab in (("pe_ttm", "PE (TTM)"), ("pb", "PB"),
+                                 ("turnover_rate", "换手率 (%)"),
+                                 ("turnover_rate_f", "换手率-自由流通 (%)")):
+                    v = r.get(fld)
+                    if v is not None and str(v) != "nan":
+                        out.append(f"{lab}: {v}")
+                for fld, lab in (("total_share", "总股本(亿股)"), ("float_share", "流通股本(亿股)"),
+                                 ("total_mv", "总市值(亿元)"), ("circ_mv", "流通市值(亿元)")):
+                    v = r.get(fld)
+                    try:
+                        out.append(f"{lab}: {float(v) / 10000:.2f}")
+                    except (TypeError, ValueError):
+                        pass
+    except Exception as e:
+        logger.debug("Tushare daily_basic failed for %s: %s", code, e)
+
+    # --- 财务指标（fina_indicator）---
+    try:
+        fi = _ts.fina_indicator(code)
+        if fi is not None and not fi.empty:
+            fi = fi.sort_values("end_date")
+            if historical and len(d) == 8:
+                fi = fi[fi["end_date"] <= d]
+            if not fi.empty:
+                r = fi.iloc[-1]
+                out.append("\n--- Tushare 财务指标 ---")
+                out.append(f"报告期: {r.get('end_date')}")
+                for fld, lab in (
+                    ("eps", "EPS"), ("bps", "每股净资产"),
+                    ("roe", "ROE (%)"), ("grossprofit_margin", "毛利率 (%)"),
+                    ("debt_to_assets", "资产负债率 (%)"),
+                    ("or_yoy", "营收同比 (%)"), ("netprofit_yoy", "净利同比 (%)"),
+                ):
+                    v = r.get(fld)
+                    if v is not None and str(v) != "nan":
+                        out.append(f"{lab}: {v}")
+                # 扣非净利润（profit_dedt，单位：元 → 亿元）
+                dedt = r.get("profit_dedt")
+                if dedt is not None and str(dedt) != "nan":
+                    try:
+                        out.append(f"扣非净利润(亿元): {float(dedt) / 1e8:.2f}")
+                    except (TypeError, ValueError):
+                        pass
+    except Exception as e:
+        logger.debug("Tushare fina_indicator failed for %s: %s", code, e)
+
+    return out
+
+
 def get_fundamentals(
     ticker: Annotated[str, "A-stock code"],
     curr_date: Annotated[str, "current date"] = None,
@@ -1040,6 +1184,17 @@ def get_fundamentals(
                             lines.append(f"{label}: {val}")
         except Exception as e:
             logger.warning("mootdx finance failed for %s: %s", code, e)
+
+        # --- Tushare 回退/增强：时点估值 + 财务指标 ---
+        # mootdx finance 在部分网络环境不可达（通达信协议被拦）；Tushare 提供
+        # 历史时点的 PE/PB/股本与 ROE/EPS 等，且支持按分析日回溯（避免未来函数）。
+        try:
+            from . import tushare_source as _ts
+
+            if _ts.available():
+                lines.extend(_tushare_fundamental_lines(code, curr_date))
+        except Exception as e:
+            logger.warning("Tushare fundamentals failed for %s: %s", code, e)
 
         # --- Eastmoney push2: basic stock info (direct HTTP) ---
         try:
@@ -1539,6 +1694,25 @@ def get_news(
             logger.warning("Sina news fetch failed for %s: %s", code, e)
 
     if not articles:
+        # 兜底：AKShare 个股新闻（东财源），覆盖东财/新浪直连对部分标的返回空的情况。
+        try:
+            from . import tushare_source as _ts
+
+            akdf = _ts.ak_stock_news(code)
+            if akdf is not None and not akdf.empty:
+                for _, r in akdf.iterrows():
+                    articles.append({
+                        "title": str(r.get("新闻标题", "") or ""),
+                        "content": str(r.get("新闻内容", "") or ""),
+                        "time": str(r.get("发布时间", "") or ""),
+                        "source": str(r.get("文章来源", "") or "东方财富"),
+                        "url": str(r.get("新闻链接", "") or ""),
+                    })
+                source_label = "东方财富(AKShare)"
+        except Exception as e:
+            logger.warning("AKShare news fetch failed for %s: %s", code, e)
+
+    if not articles:
         return f"No news found for A-stock '{code}'"
 
     news_str = ""
@@ -1680,15 +1854,83 @@ def get_global_news(
 # ---- 9. get_insider_transactions ----
 
 
+def _tushare_insider_report(code: str) -> str | None:
+    """基于 Tushare 的股东/内部人结构化报告（替代 mootdx F10 文本）。"""
+    from . import tushare_source as _ts
+
+    today = date.today()
+    start = (today - timedelta(days=730)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+
+    parts: list[str] = []
+
+    # 1) 大股东/董监高增减持（近两年）
+    try:
+        tr = _ts.stk_holdertrade(code, start, end)
+        if tr is not None and not tr.empty:
+            tr = tr.sort_values("ann_date", ascending=False)
+            parts.append("## 股东/董监高增减持（近两年）")
+            parts.append("日期 | 股东 | 类型 | 方向 | 变动(股) | 变动比例(%)")
+            for _, r in tr.head(20).iterrows():
+                parts.append(
+                    f"{r.get('ann_date')} | {r.get('holder_name')} | {r.get('holder_type')} | "
+                    f"{r.get('in_de')} | {r.get('change_vol')} | {r.get('change_ratio')}"
+                )
+    except Exception as e:
+        logger.debug("Tushare stk_holdertrade failed for %s: %s", code, e)
+
+    # 2) 十大流通股东 / 十大股东（各取最新报告期）
+    try:
+        fh = _ts.top10_floatholders(code)
+        h = _ts.top10_holders(code)
+        for title, df in (("十大流通股东", fh), ("十大股东", h)):
+            if df is None or df.empty or "end_date" not in df.columns:
+                continue
+            df = df.sort_values("end_date")
+            latest = df["end_date"].max()
+            snap = df[df["end_date"] == latest].copy()
+            if "hold_ratio" in snap.columns:
+                snap = snap.sort_values("hold_ratio", ascending=False)
+            snap = snap.head(10)
+            parts.append(f"\n## {title}（报告期 {latest}）")
+            parts.append("股东 | 持股(股) | 占比(%) | 变动(股)")
+            for _, r in snap.iterrows():
+                parts.append(
+                    f"{r.get('holder_name')} | {r.get('hold_amount')} | "
+                    f"{r.get('hold_ratio')} | {r.get('hold_change')}"
+                )
+    except Exception as e:
+        logger.debug("Tushare top10 holders failed for %s: %s", code, e)
+
+    if not parts:
+        return None
+
+    header = f"# Shareholder Research for {code} (A-stock)\n"
+    header += "# Note: A-stock equivalent of insider transactions\n"
+    header += "# Data source: Tushare Pro (top10 holders + holders trade)\n"
+    header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+    return header + "\n".join(parts)
+
+
 def get_insider_transactions(
     ticker: Annotated[str, "A-stock code"],
 ) -> str:
-    """Get shareholder/insider activity via mootdx F10.
+    """Get shareholder/insider activity.
 
-    Note: A-stock insider transaction data differs from US markets.
-    Uses mootdx F10 shareholder research as the closest equivalent.
+    Priority: Tushare Pro (structured, historical) → mootdx F10 (text fallback).
     """
     code = _normalize_ticker(ticker)
+
+    # 优先 Tushare：结构化、可回溯；mootdx 在部分网络环境不可达。
+    try:
+        from . import tushare_source as _ts
+
+        if _ts.available():
+            rep = _tushare_insider_report(code)
+            if rep:
+                return rep
+    except Exception as e:
+        logger.warning("Tushare insider report failed for %s: %s", code, e)
 
     try:
         text = _mootdx_call("F10", symbol=code, name="股东研究")
@@ -1962,6 +2204,40 @@ def _load_northbound_history(n: int = 20, curr_date=None) -> list[tuple[str, flo
     return rows[-n:]
 
 
+def _northbound_history_rows(curr_date) -> tuple[list[tuple[str, float, float]], str]:
+    """北向历史（<= 分析日，最近 20 个交易日）。优先 Tushare，回退本地缓存。
+
+    返回 (rows, 数据源标签)。rows = [(date, hgt亿, sgt亿)]。
+    注意：Tushare moneyflow_hsgt 单位为百万元，换算成亿元需 /100。
+    """
+    rows: list[tuple[str, float, float]] = []
+    try:
+        from . import tushare_source as _ts
+
+        if _ts.available():
+            end_d = str(curr_date)[:10].replace("-", "")
+            if len(end_d) == 8:
+                start_d = (
+                    datetime.strptime(end_d, "%Y%m%d") - timedelta(days=60)
+                ).strftime("%Y%m%d")
+                hs = _ts.moneyflow_hsgt(start_d, end_d)
+                if hs is not None and not hs.empty:
+                    hs = hs.sort_values("trade_date")
+                    hs = hs[hs["trade_date"] <= end_d].tail(20)
+                    for _, r in hs.iterrows():
+                        t = str(r["trade_date"])
+                        rows.append(
+                            (f"{t[:4]}-{t[4:6]}-{t[6:8]}",
+                             float(r["hgt"]) / 100.0, float(r["sgt"]) / 100.0)
+                        )
+    except Exception as e:
+        logger.warning("Tushare northbound history failed: %s", e)
+
+    if rows:
+        return rows, "Tushare moneyflow_hsgt"
+    return _load_northbound_history(20, curr_date=curr_date), "local cache"
+
+
 def get_northbound_flow(
     curr_date: Annotated[str, "Date YYYY-MM-DD"],
     include_history: Annotated[
@@ -2019,19 +2295,53 @@ def get_northbound_flow(
                     s = sgt[i] if i < len(sgt) else "N/A"
                     lines.append(f"  {t}: HGT={h} SGT={s}")
 
-                hgt_close = float(hgt[-1]) if hgt else 0
-                sgt_close = float(sgt[-1]) if sgt else 0
-                total = hgt_close + sgt_close
-                lines.append(
-                    f"\nClose: HGT(沪股通)={hgt_close:.2f}亿 "
-                    f"SGT(深股通)={sgt_close:.2f}亿 "
-                    f"Total={total:.2f}亿"
-                )
-                if total > 0:
-                    lines.append("Signal: Net northbound INFLOW (bullish)")
-                elif total < 0:
-                    lines.append("Signal: Net northbound OUTFLOW (bearish)")
-                got_realtime = True
+                # 数据质量校验：同花顺 dayChart 近期偶发返回的 hgt/sgt 数组与 time
+                # 时间轴长度不一致（报告里表现为"分钟级 N/A、收盘却给出异常大额"，
+                # 例如沪股通 -9.28 亿、深股通却 +379.75 亿）。任一侧错位或量级越界
+                # 时，不能把该侧收盘值当作当日净买入事实，需降级并标注。
+                def _leg(seq):
+                    aligned = len(seq) == n
+                    try:
+                        v = float(seq[-1]) if seq else None
+                    except (TypeError, ValueError):
+                        v = None
+                    ok = (
+                        aligned
+                        and v is not None
+                        and math.isfinite(v)
+                        and abs(v) <= 2000.0
+                    )
+                    return v, ok
+
+                h_val, h_ok = _leg(hgt)
+                s_val, s_ok = _leg(sgt)
+
+                if h_ok and s_ok:
+                    hgt_close, sgt_close = h_val, s_val
+                    total = hgt_close + sgt_close
+                    lines.append(
+                        f"\nClose: HGT(沪股通)={hgt_close:.2f}亿 "
+                        f"SGT(深股通)={sgt_close:.2f}亿 "
+                        f"Total={total:.2f}亿"
+                    )
+                    if total > 0:
+                        lines.append("Signal: Net northbound INFLOW (bullish)")
+                    elif total < 0:
+                        lines.append("Signal: Net northbound OUTFLOW (bearish)")
+                    got_realtime = True
+                else:
+                    if h_ok:
+                        lines.append(f"\nClose: HGT(沪股通)={h_val:.2f}亿（可信）")
+                    bad = "、".join(
+                        side
+                        for side, ok in (("沪股通/HGT", h_ok), ("深股通/SGT", s_ok))
+                        if not ok
+                    )
+                    lines.append(
+                        f"⚠️ 北向实时汇总数据质量异常（{bad}）：分钟时间轴与数值数组"
+                        "错位或量级超出合理区间，该侧收盘值不可作为当日净买入事实。"
+                        "[数据缺失: 可信的当日北向分侧净买入]"
+                    )
             else:
                 lines.append("No realtime data (non-trading hours or holiday)")
 
@@ -2040,9 +2350,9 @@ def get_northbound_flow(
                 _save_northbound_snapshot(today_str, hgt_close, sgt_close)
 
         if include_history:
-            history = _load_northbound_history(20, curr_date=curr_date)
+            history, hist_src = _northbound_history_rows(curr_date)
             if history:
-                lines.append("\n## Historical Daily Close (local cache, 亿元)")
+                lines.append(f"\n## Historical Daily Close ({hist_src}, 亿元)")
                 lines.append("Date       | HGT(沪股通) | SGT(深股通) | Total")
                 for date, h, s in history:
                     lines.append(f"  {date}: HGT={h:.2f} SGT={s:.2f} Total={h + s:.2f}")
@@ -2166,6 +2476,149 @@ def get_concept_blocks(
 # ---- 14. get_fund_flow ----
 
 
+def _tushare_fund_flow_rows(
+    code: str, end_date: str, n: int = 20
+) -> list[tuple[str, float, float, float]]:
+    """Tushare 个股资金流历史（<= end_date，最近 n 个交易日）。
+
+    返回 [(date, 主力净流入万, 超大单净万, 大单净万)]。
+    主力净流入 = (超大单 + 大单) 买入额 − 卖出额；Tushare 金额单位万元。
+    """
+    from . import tushare_source as _ts
+
+    if not _ts.available():
+        return []
+    end_d = str(end_date)[:10].replace("-", "")
+    if len(end_d) != 8:
+        return []
+    start_d = (
+        datetime.strptime(end_d, "%Y%m%d") - timedelta(days=int(n * 2.2) + 15)
+    ).strftime("%Y%m%d")
+    df = _ts.moneyflow(code, start_d, end_d)
+    if df is None or df.empty:
+        return []
+
+    df = df.sort_values("trade_date")
+    df = df[df["trade_date"] <= end_d].tail(n)
+
+    def _g(r, k):
+        try:
+            return float(r.get(k) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    out: list[tuple[str, float, float, float]] = []
+    for _, r in df.iterrows():
+        elg = _g(r, "buy_elg_amount") - _g(r, "sell_elg_amount")
+        lg = _g(r, "buy_lg_amount") - _g(r, "sell_lg_amount")
+        t = str(r["trade_date"])
+        out.append((f"{t[:4]}-{t[4:6]}-{t[6:8]}", elg + lg, elg, lg))
+    return out
+
+
+def _eastmoney_fund_flow_hist(
+    secid: str, curr_date: str, historical: bool, hist_limit: int
+) -> list[str]:
+    """东财 push2his 日度资金流 → 文本行（近 120 交易日窗口）。
+
+    失败时向上抛出异常，由调用方决定回退（AKShare / 标缺失）。单独抽出来是为了
+    让调用方能把它包在自己的 try 里——东财 push2 系接口近期频繁 RemoteDisconnected，
+    不能让它把实时段和整个函数一起带走。
+    """
+    url_hist = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    params_hist = {
+        "secid": secid, "lmt": hist_limit, "klt": 101,
+        "fields1": "f1,f2,f3,f7",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57",
+    }
+    rh = _em_get(url_hist, params=params_hist, timeout=10)
+    dh = rh.json()
+    hist_klines = dh.get("data", {}).get("klines", [])
+
+    # 逐行按分析日截断：接口返回的是"从今天回溯 lmt 个交易日"，
+    # 在历史日期上直接打印等于把未来的资金流喂给模型（未来函数）。
+    if historical:
+        cutoff = str(curr_date)[:10]
+        hist_klines = [k for k in hist_klines if k.split(",")[0][:10] <= cutoff]
+        # 窗口是为了"够回溯到分析日"才放大的，过滤完要裁回承诺的 20 个交易日。
+        hist_klines = hist_klines[-20:]
+
+    out: list[str] = []
+    if historical and not hist_klines:
+        # 说清楚是"这个日期取不到"，而不是让正文里凭空少一段
+        out.append(
+            f"\n## Historical Daily Fund Flow\n"
+            f"（{str(curr_date)[:10]} 及之前的资金流未能取到：该接口只提供"
+            f"从今天回溯的窗口，分析日过早时可能已超出可回溯范围。）"
+        )
+    elif hist_klines:
+        out.append(
+            f"\n## Historical Daily Fund Flow "
+            f"(last {len(hist_klines)} trading days"
+            + (f", 截至 {str(curr_date)[:10]}" if historical else "")
+            + ")"
+        )
+        out.append(
+            "Date | 主力净流入(万) | 大单(万) "
+            "| 中单(万) | 小单(万) | 超大单(万)"
+        )
+        for line in hist_klines:
+            parts = line.split(",")
+            if len(parts) >= 6:
+                out.append(
+                    f"  {parts[0]} "
+                    f"| main={float(parts[1])/1e4:.0f} "
+                    f"| large={float(parts[4])/1e4:.0f} "
+                    f"| mid={float(parts[3])/1e4:.0f} "
+                    f"| small={float(parts[2])/1e4:.0f} "
+                    f"| super={float(parts[5])/1e4:.0f}"
+                )
+    return out
+
+
+def _akshare_fund_flow_block(code: str, n: int = 20) -> str:
+    """AKShare 个股资金流兜底（东财源）。取不到返回空串。
+
+    东财直连失败时的最后一道回退；列名随 akshare 版本变动，故按包含关系匹配。
+    """
+    try:
+        from . import tushare_source as _ts
+
+        df = _ts.ak_individual_fund_flow(code)
+    except Exception:
+        return ""
+    if df is None or df.empty:
+        return ""
+
+    def _pick(*keys: str):
+        for k in keys:
+            for c in df.columns:
+                if k in str(c):
+                    return c
+        return None
+
+    c_date = _pick("日期", "date", "Date")
+    c_main = _pick("主力净流入-净额", "主力净流入")
+    c_elg = _pick("超大单净流入-净额", "超大单")
+    c_lg = _pick("大单净流入-净额", "大单")
+    if c_date is None or c_main is None:
+        return ""
+
+    rows = df.tail(n)
+    out = [
+        f"\n## Historical Daily Fund Flow (AKShare 兜底, last {len(rows)})",
+        "Date | 主力净流入 | 超大单 | 大单",
+    ]
+    for _, rr in rows.iterrows():
+        seg = f"  {rr[c_date]} | main={rr[c_main]}"
+        if c_elg is not None:
+            seg += f" | super={rr[c_elg]}"
+        if c_lg is not None:
+            seg += f" | large={rr[c_lg]}"
+        out.append(seg)
+    return "\n".join(out)
+
+
 def get_fund_flow(
     ticker: Annotated[str, "A-stock code"],
     curr_date: Annotated[str, "Date YYYY-MM-DD"],
@@ -2199,59 +2652,82 @@ def get_fund_flow(
         )
 
     try:
-        # Realtime minute-level fund flow
-        url_rt = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
-        params_rt = {
-            "secid": secid, "klt": 1,
-            "fields1": "f1,f2,f3,f7",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57",
-        }
-        klines = []
-        if not historical:
-            r = _em_get(url_rt, params=params_rt, timeout=10)
-            d = r.json()
-            klines = d.get("data", {}).get("klines", [])
+        # --- 实时分钟资金流（东财 push2）---
+        # 单独 try：东财 push2 系接口近期频繁 RemoteDisconnected，若与历史段共用一个
+        # try，实时段一失败就会让整个函数直接返回错误、连能取到的历史段也一起丢掉。
+        try:
+            url_rt = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
+            params_rt = {
+                "secid": secid, "klt": 1,
+                "fields1": "f1,f2,f3,f7",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57",
+            }
+            klines = []
+            if not historical:
+                r = _em_get(url_rt, params=params_rt, timeout=10)
+                d = r.json()
+                klines = d.get("data", {}).get("klines", [])
 
-        if klines:
-            lines.append(
-                "## Realtime Minute Flow "
-                "(主力/小单/中单/大单/超大单 净流入, 元)"
-            )
-            for line in klines[-10:]:
-                parts = line.split(",")
-                if len(parts) >= 6:
-                    lines.append(
-                        f"  {parts[0]}: "
-                        f"主力={float(parts[1])/1e4:.0f}万 "
-                        f"大单={float(parts[4])/1e4:.0f}万 "
-                        f"超大单={float(parts[5])/1e4:.0f}万"
-                    )
-
-            last_parts = klines[-1].split(",")
-            if len(last_parts) >= 2:
-                main_net = float(last_parts[1])
+            if klines:
                 lines.append(
-                    f"\nClose: 主力净流入={main_net/1e4:.0f}万元"
+                    "## Realtime Minute Flow "
+                    "(主力/小单/中单/大单/超大单 净流入, 元)"
                 )
-                if main_net > 0:
-                    lines.append(
-                        "Signal: Net main force INFLOW (bullish)"
-                    )
-                elif main_net < 0:
-                    lines.append(
-                        "Signal: Net main force OUTFLOW (bearish)"
-                    )
-        else:
-            lines.append(
-                "No realtime fund flow (non-trading hours or holiday)"
-            )
+                for line in klines[-10:]:
+                    parts = line.split(",")
+                    if len(parts) >= 6:
+                        lines.append(
+                            f"  {parts[0]}: "
+                            f"主力={float(parts[1])/1e4:.0f}万 "
+                            f"大单={float(parts[4])/1e4:.0f}万 "
+                            f"超大单={float(parts[5])/1e4:.0f}万"
+                        )
 
-        # Historical daily fund flow (push2his)
+                last_parts = klines[-1].split(",")
+                if len(last_parts) >= 2:
+                    main_net = float(last_parts[1])
+                    lines.append(
+                        f"\nClose: 主力净流入={main_net/1e4:.0f}万元"
+                    )
+                    if main_net > 0:
+                        lines.append(
+                            "Signal: Net main force INFLOW (bullish)"
+                        )
+                    elif main_net < 0:
+                        lines.append(
+                            "Signal: Net main force OUTFLOW (bearish)"
+                        )
+            elif not historical:
+                lines.append(
+                    "No realtime fund flow (non-trading hours or holiday)"
+                )
+        except Exception as e:
+            if not historical:
+                lines.append(
+                    f"⚠️ 实时分钟资金流获取失败（{type(e).__name__}），"
+                    f"已降级为仅提供历史日度资金流。"
+                    f"[数据缺失: 当日分钟级主力/超大单/大单净流入]"
+                )
+
+        # Historical daily fund flow
         if include_history:
-            url_hist = (
-                "https://push2his.eastmoney.com"
-                "/api/qt/stock/fflow/daykline/get"
-            )
+            # 优先 Tushare：历史复盘时东财 push2his 仅最近 120 交易日、更早日期整段缺失；
+            # 非历史日东财 push2 系接口也频繁 RemoteDisconnected，故同样先试 Tushare。
+            ts_rows = _tushare_fund_flow_rows(code, str(curr_date)[:10], 20)
+            if ts_rows:
+                lines.append(
+                    f"\n## Historical Daily Fund Flow (last {len(ts_rows)} trading days"
+                    + (f", 截至 {str(curr_date)[:10]}" if historical else "")
+                    + ", 源: Tushare)"
+                )
+                lines.append("Date | 主力净流入(万) | 超大单(万) | 大单(万)")
+                for d, main, elg, lg in ts_rows:
+                    lines.append(
+                        f"  {d} | main={main:.0f} | super={elg:.0f} | large={lg:.0f}"
+                    )
+                return "\n".join(lines)
+
+            # 东财 push2his（近 120 交易日）回退；失败再走 AKShare，最后才标缺失。
             # 接口返回的是"从今天回溯 lmt 个交易日"，没有 end_date 参数。复盘一个
             # 较早的日期时，若仍只要 20 天，过滤后会**一行不剩**——把"数据不对"
             # 变成"没有数据"，比不过滤更糟。按分析日与今天的间隔把窗口放大到能
@@ -2262,56 +2738,23 @@ def get_fund_flow(
                     str(curr_date)[:10], "%Y-%m-%d").date()).days
                 # 日历日 → 交易日约 ×0.7，再多留 20 天余量
                 hist_limit = min(500, 20 + int(gap_days * 0.7) + 20)
-            params_hist = {
-                "secid": secid, "lmt": hist_limit, "klt": 101,
-                "fields1": "f1,f2,f3,f7",
-                "fields2": "f51,f52,f53,f54,f55,f56,f57",
-            }
-            rh = _em_get(url_hist, params=params_hist, timeout=10)
-            dh = rh.json()
-            hist_klines = dh.get("data", {}).get("klines", [])
-
-            # 逐行按分析日截断：接口返回的是"从今天回溯 20 个交易日"，
-            # 在历史日期上直接打印等于把未来的资金流喂给模型（未来函数）。
-            if historical:
-                cutoff = str(curr_date)[:10]
-                hist_klines = [
-                    k for k in hist_klines if k.split(",")[0][:10] <= cutoff
-                ]
-                # 窗口是为了"够回溯到分析日"才放大的，过滤完要裁回承诺的 20 个交易日。
-                # 不裁的话，复盘 90 天前会返回约 40 行——既改变了请求的趋势窗口，
-                # 又把每次情绪工具的返回体撑大一倍。
-                hist_klines = hist_klines[-20:]
-
-            if historical and not hist_klines:
-                # 说清楚是"这个日期取不到"，而不是让正文里凭空少一段
-                lines.append(
-                    f"\n## Historical Daily Fund Flow\n"
-                    f"（{str(curr_date)[:10]} 及之前的资金流未能取到：该接口只提供"
-                    f"从今天回溯的窗口，分析日过早时可能已超出可回溯范围。）"
+            try:
+                lines.extend(
+                    _eastmoney_fund_flow_hist(
+                        secid, str(curr_date), historical, hist_limit
+                    )
                 )
-            elif hist_klines:
-                lines.append(
-                    f"\n## Historical Daily Fund Flow "
-                    f"(last {len(hist_klines)} trading days"
-                    + (f", 截至 {str(curr_date)[:10]}" if historical else "")
-                    + ")"
-                )
-                lines.append(
-                    "Date | 主力净流入(万) | 大单(万) "
-                    "| 中单(万) | 小单(万) | 超大单(万)"
-                )
-                for line in hist_klines:
-                    parts = line.split(",")
-                    if len(parts) >= 6:
-                        lines.append(
-                            f"  {parts[0]} "
-                            f"| main={float(parts[1])/1e4:.0f} "
-                            f"| large={float(parts[4])/1e4:.0f} "
-                            f"| mid={float(parts[3])/1e4:.0f} "
-                            f"| small={float(parts[2])/1e4:.0f} "
-                            f"| super={float(parts[5])/1e4:.0f}"
-                        )
+            except Exception as e:
+                ak_block = _akshare_fund_flow_block(code)
+                if ak_block:
+                    lines.append(ak_block)
+                else:
+                    lines.append(
+                        f"\n## Historical Daily Fund Flow\n"
+                        f"（近 20 日资金流未能取到：东财接口 {type(e).__name__}；"
+                        f"Tushare/AKShare 亦无数据。）"
+                        f"[数据缺失: 近20日主力/超大单/大单净流入]"
+                    )
 
         return "\n".join(lines)
 
@@ -2551,49 +2994,93 @@ def get_industry_comparison(
     code = _normalize_ticker(ticker)
     lines = [f"# 行业横向对比 | {code} | {trade_date}"]
 
-    # 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
-    try:
-        url = "https://push2.eastmoney.com/api/qt/clist/get"
-        params = {
-            "pn": "1",
-            "pz": "100",
-            "po": "1",
-            "np": "1",
-            "fltt": "2",
-            "invt": "2",
-            "fs": "m:90+t:2",
-            "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
-        }
-        r = _em_get(url, params=params, timeout=15)
-        d = r.json()
-        items = d.get("data", {}).get("diff", [])
+    # 1. 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
+    #    该接口近期频繁 RemoteDisconnected，单次失败即标缺失过于脆弱，故重试 3 次。
+    url = "https://push2.eastmoney.com/api/qt/clist/get"
+    params = {
+        "pn": "1",
+        "pz": "100",
+        "po": "1",
+        "np": "1",
+        "fltt": "2",
+        "invt": "2",
+        "fs": "m:90+t:2",
+        "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
+    }
+    items: list = []
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            r = _em_get(url, params=params, timeout=15)
+            items = r.json().get("data", {}).get("diff", [])
+            if items:
+                break
+        except Exception as e:
+            last_err = e
+            logger.debug("行业对比东财第 %d 次失败：%s", attempt + 1, e)
+            time.sleep(0.8 * (attempt + 1))
 
-        if items:
+    if items:
+        lines.append(
+            f"\n## 全行业表现 (东财 {len(items)} 个行业)"
+        )
+        lines.append(
+            "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
+        )
+        for i, item in enumerate(items):
+            name = item.get("f14", "")
+            change_pct = item.get("f3", 0)
+            up_count = item.get("f104", 0)
+            down_count = item.get("f105", 0)
+            leader = item.get("f140", "")
             lines.append(
-                f"\n## 全行业表现 (东财 {len(items)} 个行业)"
+                f"  {i+1}. {name} "
+                f"| {change_pct}% "
+                f"| {up_count} "
+                f"| {down_count} "
+                f"| {leader}"
             )
-            lines.append(
-                "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
-            )
-            for i, item in enumerate(items):
-                name = item.get("f14", "")
-                change_pct = item.get("f3", 0)
-                up_count = item.get("f104", 0)
-                down_count = item.get("f105", 0)
-                leader = item.get("f140", "")
-                lines.append(
-                    f"  {i+1}. {name} "
-                    f"| {change_pct}% "
-                    f"| {up_count} "
-                    f"| {down_count} "
-                    f"| {leader}"
-                )
-                if i >= top_n * 2 - 1:
+            if i >= top_n * 2 - 1:
+                lines.append(f"  ... (showing top/bottom {top_n})")
+                break
+    else:
+        # 2. AKShare 兜底（东财板块接口，与 push2 同源，可靠性有限）
+        from . import tushare_source as _ts
+
+        df = _ts.ak_industry_board()
+        if df is not None and not df.empty:
+            def _pick(*keys):
+                for k in keys:
+                    for c in df.columns:
+                        if k in str(c):
+                            return str(c)
+                return None
+
+            c_name = _pick("板块名称", "板块", "名称")
+            c_chg = _pick("涨跌幅")
+            c_net = _pick("净流入")
+            c_up = _pick("上涨家数")
+            c_down = _pick("下跌家数")
+            c_lead = _pick("领涨股票", "领涨股")
+            lines.append(f"\n## 全行业表现 (AKShare {len(df)} 个行业)")
+            lines.append("排名 | 行业 | 涨跌幅 | 净流入 | 上涨 | 下跌 | 领涨股")
+            for i, (_, row) in enumerate(df.iterrows()):
+                if i >= top_n * 2:
                     lines.append(f"  ... (showing top/bottom {top_n})")
                     break
+                lines.append(
+                    f"  {i+1}. {row.get(c_name, '') if c_name else ''} "
+                    f"| {row.get(c_chg, '') if c_chg else ''}% "
+                    f"| {row.get(c_net, '') if c_net else ''} "
+                    f"| {row.get(c_up, '') if c_up else ''} "
+                    f"| {row.get(c_down, '') if c_down else ''} "
+                    f"| {row.get(c_lead, '') if c_lead else ''}"
+                )
         else:
-            lines.append("行业数据获取为空。")
-    except Exception as e:
-        lines.append(f"行业对比查询失败: {e}")
+            err = f"{type(last_err).__name__}: {last_err}" if last_err else "多次重试后仍返回空"
+            lines.append(
+                f"行业对比查询失败（东财 push2 重试 3 次；AKShare 兜底亦无数据）：{err}"
+            )
+            lines.append("[数据缺失: 90个行业涨跌幅/成交额/资金流排名]")
 
     return "\n".join(lines)

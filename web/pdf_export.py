@@ -478,6 +478,46 @@ class _ReportPDF(FPDF):
         cleaned = _strip_think(content)
         self._render_markdown(cleaned)
 
+    def _render_table(self, rows: list[list[str]]) -> None:
+        """Render a markdown table as a real fpdf2 table (borders + aligned columns).
+
+        Falls back to plain "a | b | c" text rows if the table engine throws
+        (e.g. unsupported cell content), so a single bad table never aborts the PDF.
+        """
+        if not rows:
+            return
+        ncols = max(len(r) for r in rows)
+        rows = [r + [""] * (ncols - len(r)) for r in rows]
+
+        table_width = self._text_block_width()
+        col_width = table_width / ncols
+
+        self._use_font("", 8.5)
+        self.set_text_color(60, 60, 60)
+        self.set_draw_color(180, 180, 180)
+        self.set_line_width(0.2)
+
+        try:
+            # fpdf2.table() returns a generator that must be consumed to render.
+            for _ in self.table(
+                rows=rows,
+                width=table_width,
+                col_widths=col_width,
+                first_row_as_headings=True,
+                text_align="LEFT",
+                v_align="TOP",
+                wrapmode=WrapMode.CHAR,
+                line_height=4.5,
+                padding=2,
+                borders_layout="ALL",
+            ):
+                pass
+        except Exception:
+            # Fallback: flatten rows to text so the report stays complete.
+            for row in rows:
+                self._write_multicell(5, " | ".join(row))
+        self.ln(2)
+
     def _render_markdown(self, text: str) -> None:
         """Render markdown-formatted text with basic styling."""
         lines = text.split("\n")
@@ -540,19 +580,30 @@ class _ReportPDF(FPDF):
                 i += 1
                 continue
 
-            # Table rows (|col|col|) → render compactly; fixed-width spacing
-            # creates large visual gaps in proportional PDF fonts.
+            # Table (|col|col|) → collect the whole block (header + separator +
+            # data rows) and render as a real fpdf2 table with borders & aligned
+            # columns, instead of flattening cells into a single text line.
             if stripped.startswith("|") and stripped.endswith("|"):
-                # Skip separator rows like |---|---|
-                if re.match(r"^\|[-:\s|]+\|$", stripped):
+                table_lines: list[str] = []
+                while i < len(lines):
+                    tl = lines[i].strip()
+                    if not (tl.startswith("|") and tl.endswith("|")):
+                        break
+                    table_lines.append(tl)
                     i += 1
-                    continue
-                self._use_font("", 9)
-                self.set_text_color(60, 60, 60)
-                cells = [c.strip() for c in stripped.strip("|").split("|")]
-                row_text = _format_table_cells(cells)
-                self._write_multicell(5, row_text)
-                i += 1
+
+                rows: list[list[str]] = []
+                for tl in table_lines:
+                    if re.match(r"^\|[-:\s|]+\|$", tl):  # separator row
+                        continue
+                    cells = [
+                        _compact_inline_text(_strip_md_inline(c.strip()))
+                        for c in tl.strip("|").split("|")
+                    ]
+                    rows.append(cells)
+
+                if rows:
+                    self._render_table(rows)
                 continue
 
             # Regular paragraph — collect consecutive non-special lines
@@ -596,15 +647,17 @@ def _collect_sections(
 
     debate = final_state.get("investment_debate_state")
     if debate and isinstance(debate, dict):
+        # 每个「=== 标题 ===」块之间用空行分隔；否则标题会与前一段正文并入同一
+        # 个 Markdown 段落，渲染成 HTML 时换行被折叠为空格（标题不再独立成行）。
         parts = []
         if debate.get("bull_history"):
-            parts.append(f"=== 多方论点 ===\n{debate['bull_history']}")
+            parts.append(f"=== 多方论点 ===\n\n{debate['bull_history'].strip()}")
         if debate.get("bear_history"):
-            parts.append(f"\n=== 空方论点 ===\n{debate['bear_history']}")
+            parts.append(f"=== 空方论点 ===\n\n{debate['bear_history'].strip()}")
         if debate.get("judge_decision"):
-            parts.append(f"\n=== 研究经理决策 ===\n{debate['judge_decision']}")
+            parts.append(f"=== 研究经理决策 ===\n\n{debate['judge_decision'].strip()}")
         if parts:
-            text = _strip_think("\n".join(parts))
+            text = _strip_think("\n\n".join(parts))
             if ticker:
                 text = normalize_stock_mentions(text, ticker, final_state)
             sections.append(("多空辩论", text))
@@ -630,11 +683,11 @@ def _collect_sections(
                                  ("conservative_history", "保守观点"),
                                  ("neutral_history", "中性观点")]:
             if risk.get(key_name):
-                parts.append(f"=== {label} ===\n{risk[key_name]}")
+                parts.append(f"=== {label} ===\n\n{risk[key_name].strip()}")
         if risk.get("judge_decision"):
-            parts.append(f"\n=== 风控决策 ===\n{risk['judge_decision']}")
+            parts.append(f"=== 风控决策 ===\n\n{risk['judge_decision'].strip()}")
         if parts:
-            text = _strip_think("\n".join(parts))
+            text = _strip_think("\n\n".join(parts))
             if ticker:
                 text = normalize_stock_mentions(text, ticker, final_state)
             sections.append(("风控评估", text))
@@ -700,3 +753,124 @@ def generate_markdown(final_state: dict[str, Any], ticker: str, trade_date: str,
         out.append("")
 
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# HTML export (recommended for best table & emoji rendering)
+# ---------------------------------------------------------------------------
+
+_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ title }}</title>
+<style>
+  :root {
+    --accent: #ff5a1f;
+    --bg: #ffffff;
+    --text: #222;
+    --muted: #666;
+    --border: #e0e0e0;
+    --thead-bg: #f7f7f7;
+    --zebra: #fafafa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0;
+    font-family: -apple-system, "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC",
+                 "WenQuanYi Micro Hei", sans-serif;
+    background: #f5f5f5; color: var(--text); line-height: 1.7;
+  }
+  .report { max-width: 900px; margin: 0 auto; background: var(--bg);
+            padding: 40px 48px; box-shadow: 0 1px 8px rgba(0,0,0,.08); }
+  .cover { text-align: center; padding: 24px 0 32px; border-bottom: 2px solid var(--accent); }
+  .cover h1 { color: var(--accent); font-size: 26px; margin: 0 0 18px; }
+  .cover .ticker { font-size: 40px; font-weight: 700; margin: 8px 0; }
+  .cover .meta { color: var(--muted); font-size: 14px; margin: 4px 0; }
+  .cover .signal { font-size: 34px; font-weight: 700; margin: 14px 0; }
+  .cover .disclaimer { color: var(--muted); font-size: 12px; margin-top: 18px;
+                       max-width: 640px; margin-left: auto; margin-right: auto; }
+  .warning { background: #fff4e5; border: 1px solid #ffd9a8; color: #8a4b00;
+             padding: 10px 16px; border-radius: 6px; margin: 14px auto;
+             max-width: 640px; text-align: left; font-size: 13px; }
+  section { margin: 28px 0; }
+  section h2 { color: var(--accent); font-size: 20px; border-left: 4px solid var(--accent);
+               padding-left: 12px; margin: 24px 0 14px; }
+  h3 { font-size: 16px; margin: 18px 0 8px; }
+  p { margin: 8px 0; }
+  ul, ol { padding-left: 24px; }
+  li { margin: 4px 0; }
+  blockquote { margin: 10px 0; padding: 8px 16px; border-left: 3px solid #ccc;
+               color: var(--muted); background: #fafafa; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 20px 0; }
+  a { color: var(--accent); text-decoration: none; }
+  code { background: #f3f3f3; padding: 1px 5px; border-radius: 3px;
+         font-family: Consolas, "Courier New", monospace; font-size: 0.92em; }
+  pre { background: #f7f7f7; padding: 12px; border-radius: 6px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0;
+          font-size: 13.5px; }
+  th, td { border: 1px solid var(--border); padding: 7px 10px;
+           text-align: left; vertical-align: top; }
+  th { background: var(--thead-bg); font-weight: 600; }
+  tbody tr:nth-child(even) { background: var(--zebra); }
+  .footer { text-align: center; color: var(--muted); font-size: 11px;
+            margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border); }
+  @media print {
+    body { background: #fff; }
+    .report { box-shadow: none; max-width: none; padding: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="report">
+  <div class="cover">
+    <h1>A股多Agent投研分析报告</h1>
+    {% if warning %}<div class="warning">{{ warning }}</div>{% endif %}
+    <div class="ticker">{{ ticker_label }}</div>
+    <div class="meta">分析日期：{{ trade_date }}</div>
+    <div class="meta">生成时间：{{ generated_at }}</div>
+    <div class="signal" style="color: {{ signal_color }}">{{ signal }}</div>
+    <div class="disclaimer">免责声明：本报告由 AI 多 Agent 系统自动生成，仅供学习研究与技术演示，不构成任何投资建议。投资决策请咨询持牌专业机构，使用本报告所产生的任何损失由使用者自行承担。</div>
+  </div>
+  {{ body }}
+  <div class="footer">仅供学习研究，不构成投资建议 · TradingAgents-Astock</div>
+</div>
+</body>
+</html>
+"""
+
+
+def generate_html(final_state: dict[str, Any], ticker: str, trade_date: str, signal: str) -> str:
+    """Generate a self-contained HTML report (recommended export).
+
+    Tables and emoji render perfectly in any browser; users can "Save as PDF"
+    from the browser print dialog for a PDF copy. Uses markdown_it (bundled
+    with streamlit) + Jinja2 — no extra dependencies.
+    """
+    from jinja2 import Template
+    from markdown_it import MarkdownIt
+
+    md = MarkdownIt("commonmark", {"html": False, "linkify": True, "typographer": False})
+    md.enable(["table", "strikethrough"])  # GFM extensions: tables + ~~del~~
+
+    body_parts: list[str] = []
+    for title, content in _collect_sections(final_state, ticker):
+        body_parts.append(f"<section><h2>{title}</h2>\n{md.render(content)}</section>")
+    body = "\n".join(body_parts)
+
+    r, g, b = _signal_color(signal)
+    signal_color = f"rgb({r},{g},{b})"
+
+    template = Template(_HTML_TEMPLATE)
+    return template.render(
+        title=f"A股多Agent投研分析报告 - {stock_display_label(ticker, final_state)}",
+        ticker_label=stock_display_label(ticker, final_state),
+        trade_date=trade_date,
+        generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        signal=signal.upper(),
+        signal_color=signal_color,
+        warning=_missing_data_warning(final_state) or "",
+        body=body,
+    )

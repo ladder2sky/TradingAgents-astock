@@ -146,7 +146,22 @@
 | **财联社** | HTTP (cls.cn) | 全球财经快讯 |
 | **百度股市通** | HTTP (finance.pae.baidu) | 概念板块分类、资金流向 |
 
-> 完全不依赖 Tushare（积分墙）、Alpha Vantage（海外 API）、Yahoo Finance（不支持 A 股）。
+> **核心数据层不依赖 Tushare**（积分墙）、Alpha Vantage（海外 API）、Yahoo Finance（不支持 A 股）——上表直连源已覆盖行情、财务三表、资金流、北向、行业等全部工具，**不装任何 extras 即可开箱运行**。
+
+### 可选回退层：Tushare Pro + AKShare
+
+东财 `push2` 系接口近期频繁 `RemoteDisconnected`（资金流 / 北向 / 行业板块等），直连源偶发取不到数。可选安装 `[astock-data]` 后，系统会在直连源失败时**自动回退**到 **Tushare Pro（主）+ AKShare（兜底）**：
+
+```bash
+pip install -e ".[astock-data]"
+
+# 在 .env 配置（Tushare token 免费注册获取：https://tushare.pro/register）
+TUSHARE_TOKEN=你的token
+```
+
+回退层覆盖：历史个股资金流、北向历史、时点估值与**换手率**、**扣非净利润**、财务指标、行业板块行情等。
+
+该层**完全可选**：不安装 `[astock-data]` 或不配 `TUSHARE_TOKEN` 时，行为与之前一致——直连源失败即如实标注 `[数据缺失: xxx]`，**不会静默编造**。回退层同样遵守时点截断（历史分析日不会使用当日实时数据）。
 
 ---
 
@@ -168,6 +183,10 @@ pip install "google-genai>=1.53.0" "httpx>=0.28.1"
 
 # 如需让节点走你个人 Claude Pro/Max 订阅额度而非 API 计费（可选）：
 pip install -e ".[agentsdk]"
+
+# 如需在直连源（mootdx / 东财等）被限流或断连时自动回退到
+# Tushare Pro + AKShare，提升历史资金流 / 北向 / 换手率 / 扣非等取数成功率（可选）：
+pip install -e ".[astock-data]"
 ```
 
 > **装完即可用，无需 Docker。** 安装后直接跑 `streamlit run web/app.py`（Web UI）或 `tradingagents`（CLI）即可，详见下方「Web UI」「CLI 方式」两节。Docker 仅是可选的部署方式，本地开发不需要。

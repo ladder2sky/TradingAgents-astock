@@ -93,11 +93,11 @@ class ResearchPlan(BaseModel):
 def render_research_plan(plan: ResearchPlan) -> str:
     """Render a ResearchPlan to markdown for storage and the trader's prompt context."""
     return "\n".join([
-        f"**Recommendation**: {plan.recommendation.value}",
+        f"**推荐评级**: {plan.recommendation.value}",
         "",
-        f"**Rationale**: {plan.rationale}",
+        f"**论据**: {plan.rationale}",
         "",
-        f"**Strategic Actions**: {plan.strategic_actions}",
+        f"**策略行动**: {plan.strategic_actions}",
     ])
 
 
@@ -135,16 +135,16 @@ class TraderProposal(BaseModel):
 def render_trader_proposal(proposal: TraderProposal) -> str:
     """Render a TraderProposal to markdown.
 
-    The trailing ``FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL**`` line is
-    preserved for backward compatibility with the analyst stop-signal text
-    and any external code that greps for it.
+    The trailing ``最终交易建议: **BUY/HOLD/SELL**`` line mirrors the old English
+    ``FINAL TRANSACTION PROPOSAL`` stop-signal convention; the action value stays
+    the canonical uppercase enum so downstream consumers keep matching.
     """
     return "\n".join([
-        f"**Action**: {proposal.action.value}",
+        f"**操作**: {proposal.action.value}",
         "",
-        f"**Reasoning**: {proposal.reasoning}",
+        f"**理由**: {proposal.reasoning}",
         "",
-        f"FINAL TRANSACTION PROPOSAL: **{proposal.action.value.upper()}**",
+        f"最终交易建议: **{proposal.action.value.upper()}**",
     ])
 
 
@@ -195,17 +195,18 @@ def render_pm_decision(decision: PortfolioDecision) -> str:
     """Render a PortfolioDecision back to the markdown shape the rest of the system expects.
 
     Memory log, CLI display, and saved report files all read this markdown,
-    so the rendered output preserves the exact section headers (``**Rating**``,
-    ``**Executive Summary**``, ``**Investment Thesis**``) that downstream
-    parsers and the report writers already handle.
+    so the rendered output keeps stable Chinese section headers (``**评级**``,
+    ``**执行摘要**``, ``**投资逻辑**``) that downstream parsers handle —
+    including the bilingual rating parser in
+    :mod:`tradingagents.agents.utils.rating`.
     """
     parts = [
-        f"**Rating**: {decision.rating.value}",
+        f"**评级**: {decision.rating.value}",
         "",
-        f"**Executive Summary**: {decision.executive_summary}",
+        f"**执行摘要**: {decision.executive_summary}",
         "",
-        f"**Investment Thesis**: {decision.investment_thesis}",
+        f"**投资逻辑**: {decision.investment_thesis}",
     ]
     if decision.time_horizon:
-        parts.extend(["", f"**Time Horizon**: {decision.time_horizon}"])
+        parts.extend(["", f"**时间范围**: {decision.time_horizon}"])
     return "\n".join(parts)
